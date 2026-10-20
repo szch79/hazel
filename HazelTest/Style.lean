@@ -520,6 +520,64 @@ info: Try this:
 #guard_msgs in
 def dn_fail_typed_fun (bs : List DnBase) : List Nat := bs.map fun (b : DnBase) => DnBase.toNat b
 
+/-! ### Receivers whose type head is an implicit argument -/
+
+-- A program generic in its monad: the call fixes the monad from its expected type.
+abbrev DnProg (α : Type) := ∀ {m : Type → Type} [Monad m], m α
+
+def Id.dnTwice {α : Type} (x : Id α) : α × α := (x.run, x.run)
+
+def dnProg : DnProg Nat := pure 1
+
+def dnProgOf (n : Nat) : DnProg Nat := pure n
+
+-- Passing: the call solves the monad of `x` from its expected type, which
+-- `x.dnTwice` does not have, so the type of `x` there is not known.
+#guard_msgs in
+def dn_pass_implicit_head (x : DnProg Nat) : Nat × Nat := Id.dnTwice x
+
+#guard_msgs in
+def dn_pass_implicit_head_const : Nat × Nat := Id.dnTwice dnProg
+
+#guard_msgs in
+def dn_pass_implicit_head_app : Nat × Nat := Id.dnTwice (dnProgOf 1)
+
+-- Failing: an explicit argument or an ascription gives the head, and an
+-- implicit not in head position is solved by unification.
+/--
+warning: Use dot notation: `(x Id).dnTwice`
+
+Note: This linter can be disabled with `set_option linter.hazel.style.preferDotNotation false`
+---
+info: Try this:
+  [apply] (x Id).dnTwice
+-/
+#guard_msgs in
+def dn_fail_explicit_head (x : (m : Type → Type) → [Monad m] → m Nat) : Nat × Nat :=
+  Id.dnTwice (x Id)
+
+/--
+warning: Use dot notation: `(x : Id Nat).dnTwice`
+
+Note: This linter can be disabled with `set_option linter.hazel.style.preferDotNotation false`
+---
+info: Try this:
+  [apply] (x : Id Nat).dnTwice
+-/
+#guard_msgs in
+def dn_fail_ascribed_head (x : DnProg Nat) : Nat × Nat := Id.dnTwice (x : Id Nat)
+
+/--
+warning: Use dot notation: `v.map id`
+
+Note: This linter can be disabled with `set_option linter.hazel.style.preferDotNotation false`
+---
+info: Try this:
+  [apply] v.map id
+-/
+#guard_msgs in
+def dn_fail_implicit_not_head (v : ∀ {n}, Vector Nat n) : Vector Nat 2 := Vector.map id v
+
 /-! ### Calls not written in prefix form -/
 
 #guard_msgs in

@@ -247,6 +247,10 @@ or `@Ns.f`.
 numeric literals) are never flagged.  Neither is a local variable bound
 without a type annotation (`{x}` in a signature, an auto-bound implicit,
 `fun x`), since its type may have been inferred from the call itself.  A
+receiver whose type is headed by one of its own implicit arguments
+(`x : ∀ {m} [Monad m], m α`) is not flagged either, since `x.f` leaves that
+argument unknown; an explicit argument or a type ascription (`(x : Id α)`)
+fixes it, and such calls are flagged.  A
 notation that passes the expected type on to its operands (`+`, `-`, `*`,
 `/`, `%`, `++`, `|||`, `^^^`, `&&&`, the base of `^`, the right operand of
 `•`, prefix `-`) is skipped when those operands are, so `2 ^ k` and `-2` are

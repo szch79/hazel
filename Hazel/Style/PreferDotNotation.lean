@@ -21,7 +21,8 @@ mirrors the two rules Lean applies to dot notation:
 - `x.f` looks up `f` in the namespace of the head of the type of `x`,
   unfolding definitions until some namespace has it (`resolveLVal`).  The
   linter uses the type of `x` as written, before any coercion the call
-  inserted.
+  inserted, and with the implicit arguments of `x` that the call solved from
+  its expected type left unknown, as they are in `x.f`.
 - `x.f` passes `x` to the first parameter whose declared type is headed by
   that namespace, skipping parameters bound by named arguments
   (`addLValArg`).  The linter requires this to be the explicit parameter
@@ -238,11 +239,19 @@ private def findMember? (typeName : Name) (short : String) : MetaM (Option Name)
 /--
 Whether `x.short`, for `x : type`, resolves to `fnName`.  Following
 `resolveLVal`, look the name up in the namespace of the head of `type`,
-unfolding one definition at a time until some namespace has it.
+unfolding one definition at a time until some namespace has it.  As in
+`consumeImplicits`, leading implicit and instance implicit binders of `type`
+are opened first: `x.f` fills them with fresh metavariables, so a head that is
+one of them is unknown and nothing is found.  A strict implicit binder is not
+consumed without arguments, and Lean then looks in `Function`, which is not
+mirrored.
 -/
 private partial def resolvesTo (type : Expr) (short : String) (fnName : Name) :
     MetaM Bool := do
   let type ← whnfCore (← instantiateMVars type)
+  if let .forallE _ _ _ bi := type then
+    unless bi.isImplicit || bi.isInstImplicit do return false
+    return ← forallBoundedTelescope type (some 1) fun _ body => resolvesTo body short fnName
   let .const head _ := type.getAppFn | return false
   if let some n ← findMember? head short then return n == fnName
   match ← unfoldDefinition? type with
@@ -250,18 +259,64 @@ private partial def resolvesTo (type : Expr) (short : String) (fnName : Name) :
   | none => return false
 
 /--
-Whether `x.short` resolves to `fnName`, where `recv` is `x` as elaborated in
-the call.  A local bound without a type annotation (`{x}` in a signature, an
-auto-bound implicit, `∀ x`, `fun x`) is recorded with a metavariable type
-that something assigned later, possibly the call itself, which `x.f` cannot
-use.  Such a receiver is rejected, even though a binder whose type comes from
-an expected type (as in `fun x` passed as an argument) would have worked.
+The type of `fn` applied to `args` as `elabAppArgs` would elaborate it
+without an expected type, or `none` if the type of `fn` has fewer binders
+than `args`.  Each implicit argument is a fresh metavariable, each explicit
+one is the argument itself, unified with its binder type, and each instance
+argument is synthesized after all arguments are placed.  The instances of the
+call are not reused: their types were fixed by the expected type of the call,
+so unifying them would solve exactly the implicits `x.f` leaves unknown.
 -/
-private def receiverResolvesTo (recv : Expr) (short : String) (fnName : Name) :
-    MetaM Bool := do
-  let type ← inferType recv
-  if recv.isFVar && type.consumeMData.getAppFn.isMVar then return false
-  resolvesTo type short fnName
+private def elabAppType? (fn : Expr) (args : Array Expr) : MetaM (Option Expr) := do
+  let mut type ← inferType fn
+  let mut insts := #[]
+  for arg in args do
+    unless type.isForall do type ← whnf type
+    let .forallE _ d b bi := type | return none
+    let val ←
+      if bi.isExplicit then
+        discard <| isDefEq d (← inferType arg)
+        pure arg
+      else if bi.isInstImplicit then
+        let inst ← mkFreshExprMVar d .synthetic
+        insts := insts.push inst
+        pure inst
+      else
+        mkFreshExprMVar d
+    type := b.instantiate1 val
+  for inst in insts do
+    try
+      let instType ← instantiateMVars (← inferType inst)
+      if let some val ← synthInstance? instType then
+        if ← isDefEq instType (← inferType val) then
+          discard <| isDefEq inst val
+    catch _ => pure ()
+  instantiateMVars type
+
+/--
+Whether `x.short` resolves to `fnName`, where `recv` is `x` as elaborated in
+the call and `ascribed` tells whether `x` is a type ascription or `show`.  A
+local bound without a type annotation (`{x}` in a signature, an auto-bound
+implicit, `∀ x`, `fun x`) is recorded with a metavariable type that something
+assigned later, possibly the call itself, which `x.f` cannot use.  Such a
+receiver is rejected, even though a binder whose type comes from an expected
+type (as in `fun x` passed as an argument) would have worked.
+
+`x.f` elaborates `x` without an expected type, so the implicit arguments of
+`x` that the call solved from its expected type are unknown there.  The type
+`x.f` sees is that of `x` rebuilt by `elabAppType?` from its head and its
+explicit arguments.  An ascription gives its own expected type, so its type
+in the call is the one `x.f` sees.
+-/
+private def receiverResolvesTo (recv : Expr) (ascribed : Bool) (short : String)
+    (fnName : Name) : MetaM Bool := do
+  let recv := (← instantiateMVars recv).consumeMData
+  let fn := recv.getAppFn
+  if fn.isFVar && (← inferType fn).consumeMData.getAppFn.isMVar then return false
+  if ascribed then return ← resolvesTo (← inferType recv) short fnName
+  match ← elabAppType? fn recv.getAppArgs with
+  | some type => resolvesTo type short fnName
+  | none => resolvesTo (← inferType recv) short fnName
 
 /-! ## Linter -/
 
@@ -306,8 +361,10 @@ def dotNotationLinter : Lean.Linter where run := withSetOptionIn fun _stx => do
     let recv := call.positional[idx]!
     if isSkippedReceiver skippedKinds receiverOperands recv then continue
     let some (recvCtx, recvInfo) := rangeKey recv >>= bySyntax.get? | continue
+    let ascribed := (unparen recv).isOfKind ``Parser.Term.typeAscription ||
+      (unparen recv).isOfKind ``Parser.Term.show
     let resolves ← liftCoreM do
-      try recvInfo.runMetaM recvCtx (receiverResolvesTo recvInfo.expr short fnName)
+      try recvInfo.runMetaM recvCtx (receiverResolvesTo recvInfo.expr ascribed short fnName)
       catch _ => return false
     unless resolves do continue
     let some suggestion := suggestion? src ti.stx call recv short | continue
